@@ -1,7 +1,7 @@
 const AdminAuth = require("./adminAuth.model");
 const jwt = require("jsonwebtoken");
 const bcrypt = require('bcrypt');
-const config = require('../../../config/default');
+const config = require('../../../config/default')
 
 exports.adminRegister = async (req, res, next) => {
     const { name, email, password } = req.body;
