@@ -14,6 +14,17 @@ const parseDay = (value) => {
 };
 const blocking = ["confirmed"];
 
+// A checkout date is stored at UTC midnight. Complete a stay only after
+// the entire checkout calendar day has passed.
+exports.completeExpiredBookings = async () => {
+    const todayUtc = new Date();
+    todayUtc.setUTCHours(0, 0, 0, 0);
+    await Booking.updateMany(
+        { status: "confirmed", checkOut: { $lt: todayUtc } },
+        { $set: { status: "completed" } }
+    );
+};
+
 exports.createBooking = async (req, res, next) => {
     try {
         const {
@@ -137,6 +148,7 @@ exports.createBooking = async (req, res, next) => {
 
 exports.listBookings = async (req, res, next) => {
     try {
+        await exports.completeExpiredBookings();
         const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
         const filter = {};
@@ -214,6 +226,25 @@ exports.updateBookingStatus = async (req, res, next) => {
             message: "Booking status updated",
             data: booking
         });
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.updateVisitStatus = async (req, res, next) => {
+    try {
+        const { visitStatus } = req.body || {};
+        if (!["visited", "not_visited"].includes(visitStatus)) {
+            return fail(res, 400, "Invalid guest visit status");
+        }
+        const booking = await Booking.findById(req.params.id);
+        if (!booking) return fail(res, 404, "Booking not found");
+        if (booking.status !== "confirmed") {
+            return fail(res, 409, "Guest visit status can only be updated for confirmed bookings");
+        }
+        booking.visitStatus = visitStatus;
+        await booking.save();
+        res.json({ success: true, message: "Guest visit status updated", data: booking });
     } catch (err) {
         next(err);
     }

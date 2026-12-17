@@ -133,6 +133,11 @@ const bookingSchema = new mongoose.Schema({
         default: "pending",
         index: true
     },
+    visitStatus: {
+        type: String,
+        enum: ["pending", "visited", "not_visited"],
+        default: "pending"
+    },
 }, {
     timestamps: true
 });
