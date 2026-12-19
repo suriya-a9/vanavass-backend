@@ -102,8 +102,8 @@ const bookingSchema = new mongoose.Schema({
     },
     paymentMethod: {
         type: String,
-        enum: ["upi", "card", "net_banking", "pay_at_property"],
-        default: "pay_at_property"
+        enum: ["upi", "card", "net_banking", "pay_at_property", "online", "cod"],
+        default: "cod"
     },
     paymentStatus: {
         type: String,
@@ -137,6 +137,13 @@ const bookingSchema = new mongoose.Schema({
         type: String,
         enum: ["pending", "visited", "not_visited"],
         default: "pending"
+    },
+    payment: {
+        razorpayOrderId: { type: String, default: "" },
+        razorpayPaymentId: { type: String, default: "" },
+        razorpaySignature: { type: String, default: "" },
+        paidAt: { type: Date, default: null },
+        lastPaymentError: { type: String, default: "" }
     },
 }, {
     timestamps: true

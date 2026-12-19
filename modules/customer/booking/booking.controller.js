@@ -12,7 +12,43 @@ const parseDay = (value) => {
     const date = new Date(`${value}T00:00:00.000Z`);
     return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : date;
 };
+
 const blocking = ["confirmed"];
+
+const razorpayConfig = () => ({
+    keyId: process.env.RAZORPAY_KEY_ID,
+    keySecret: process.env.RAZORPAY_KEY_SECRET,
+    webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET
+});
+const hmac = (value, secret) => crypto.createHmac("sha256", secret).update(value).digest("hex");
+const safeEqual = (a, b) => {
+    const left = Buffer.from(String(a || ""), "utf8");
+    const right = Buffer.from(String(b || ""), "utf8");
+    return left.length === right.length && crypto.timingSafeEqual(left, right);
+};
+const razorpayRequest = async (path, method, body) => {
+    const { keyId, keySecret } = razorpayConfig();
+    if (!keyId || !keySecret) {
+        const err = new Error("Razorpay is not configured. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to the backend environment.");
+        err.status = 503;
+        throw err;
+    }
+    const response = await fetch(`https://api.razorpay.com/v1${path}`, {
+        method,
+        headers: {
+            Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`,
+            "Content-Type": "application/json"
+        },
+        ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        const err = new Error(result.error?.description || "Unable to communicate with Razorpay.");
+        err.status = response.status >= 500 ? 502 : 400;
+        throw err;
+    }
+    return result;
+};
 
 // A checkout date is stored at UTC midnight. Complete a stay only after
 // the entire checkout calendar day has passed.
@@ -75,7 +111,7 @@ exports.createBooking = async (req, res, next) => {
         const phone = rawPhone.startsWith("+") ? `+${digits}` : digits.length === 10 ? `+91${digits}` : `+${digits}`;
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail(res, 400, "Enter a valid email address");
         if (!/^[+()\d\s.-]{7,20}$/.test(phone)) return fail(res, 400, "Enter a valid phone number");
-        const methods = ["upi", "card", "net_banking", "pay_at_property"];
+        const methods = ["online", "cod"];
         if (!methods.includes(paymentMethod)) return fail(res, 400, "Select a valid payment method");
 
         const overlaps = await Booking.find({
@@ -124,6 +160,7 @@ exports.createBooking = async (req, res, next) => {
             guests,
             paymentMethod,
             paymentStatus: "pending",
+            payment: {},
             pricing: {
                 currency: room.price?.currency || "INR",
                 nights,
@@ -141,6 +178,153 @@ exports.createBooking = async (req, res, next) => {
             message: "Booking request received",
             data: await booking.populate("room", "title images roomSize maxGuests price")
         });
+    } catch (err) {
+        next(err);
+    }
+};
+
+
+exports.createRazorpayOrder = async (req, res, next) => {
+    try {
+        const booking = await Booking.findById(req.params.id);
+        if (!booking) return fail(res, 404, "Booking not found");
+        if (booking.paymentMethod !== "online") return fail(res, 400, "This booking is not an online payment booking.");
+        if (booking.status === "cancelled") return fail(res, 409, "Cancelled bookings cannot be paid.");
+        if (booking.paymentStatus === "paid") return fail(res, 409, "This booking is already paid.");
+        if (booking.payment?.razorpayOrderId) {
+            return res.json({
+                success: true,
+                data: {
+                    orderId: booking.payment.razorpayOrderId,
+                    amount: Math.round(Number(booking.totalAmount) * 100),
+                    currency: booking.pricing?.currency || "INR",
+                    keyId: razorpayConfig().keyId,
+                    bookingReference: booking.bookingReference
+                }
+            });
+        }
+        const amount = Math.round(Number(booking.totalAmount) * 100);
+        if (!Number.isSafeInteger(amount) || amount < 100) return fail(res, 400, "Booking amount must be at least ₹1.");
+        const order = await razorpayRequest("/orders", "POST", {
+            amount,
+            currency: booking.pricing?.currency || "INR",
+            receipt: booking.bookingReference.slice(0, 40),
+            notes: {
+                bookingId: String(booking._id),
+                bookingReference: booking.bookingReference
+            }
+        });
+        booking.payment = { ...(booking.payment?.toObject?.() || booking.payment || {}), razorpayOrderId: order.id, lastPaymentError: "" };
+        await booking.save();
+        res.json({
+            success: true,
+            data: {
+                orderId: order.id,
+                amount: order.amount,
+                currency: order.currency,
+                keyId: razorpayConfig().keyId,
+                bookingReference: booking.bookingReference
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.verifyRazorpayPayment = async (req, res, next) => {
+    try {
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+        const booking = await Booking.findById(req.params.id);
+        if (!booking) return fail(res, 404, "Booking not found");
+        if (booking.paymentMethod !== "online") return fail(res, 400, "This booking does not use online payment.");
+        if (!booking.payment?.razorpayOrderId || booking.payment.razorpayOrderId !== razorpay_order_id) {
+            return fail(res, 400, "Payment order does not match this booking.");
+        }
+        const { keySecret } = razorpayConfig();
+        if (!keySecret) return fail(res, 503, "Razorpay is not configured.");
+        const expected = hmac(`${razorpay_order_id}|${razorpay_payment_id}`, keySecret);
+        if (!safeEqual(expected, razorpay_signature)) return fail(res, 400, "Payment signature verification failed.");
+        booking.payment.razorpayPaymentId = razorpay_payment_id;
+        booking.payment.razorpaySignature = razorpay_signature;
+        booking.payment.paidAt = new Date();
+        booking.payment.lastPaymentError = "";
+        booking.paymentStatus = "paid";
+        await booking.save();
+        res.json({ success: true, message: "Payment verified successfully.", data: booking });
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.markRazorpayPaymentFailed = async (req, res, next) => {
+    try {
+        const booking = await Booking.findById(req.params.id);
+        if (!booking) return fail(res, 404, "Booking not found");
+        if (booking.paymentMethod !== "online" || booking.paymentStatus === "paid") {
+            return fail(res, 409, "Payment status cannot be changed for this booking.");
+        }
+        booking.paymentStatus = "failed";
+        booking.payment.lastPaymentError = String(req.body?.reason || "Payment was not completed").slice(0, 500);
+        await booking.save();
+        res.json({ success: true, message: "Payment failure recorded.", data: booking });
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.razorpayWebhook = async (req, res, next) => {
+    try {
+        const { webhookSecret } = razorpayConfig();
+        if (!webhookSecret) return fail(res, 503, "Razorpay webhook is not configured.");
+        const signature = req.headers["x-razorpay-signature"];
+        const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
+        const expected = hmac(rawBody, webhookSecret);
+        if (!signature || !safeEqual(expected, signature)) return fail(res, 400, "Invalid Razorpay webhook signature.");
+        const event = JSON.parse(rawBody.toString("utf8"));
+        if (["payment.captured", "order.paid"].includes(event.event)) {
+            const paymentEntity = event.payload?.payment?.entity;
+            const orderEntity = event.payload?.order?.entity;
+            const orderId = paymentEntity?.order_id || orderEntity?.id;
+            const paymentId = paymentEntity?.id || "";
+            const bookingId = paymentEntity?.notes?.bookingId || orderEntity?.notes?.bookingId;
+            const filter = bookingId ? { _id: bookingId } : { "payment.razorpayOrderId": orderId };
+            const booking = await Booking.findOne(filter);
+            if (booking && booking.paymentMethod === "online" && booking.payment?.razorpayOrderId === orderId) {
+                booking.paymentStatus = "paid";
+                booking.payment.razorpayPaymentId = paymentId || booking.payment.razorpayPaymentId;
+                booking.payment.paidAt = booking.payment.paidAt || new Date();
+                booking.payment.lastPaymentError = "";
+                await booking.save();
+            }
+        } else if (event.event === "payment.failed") {
+            const paymentEntity = event.payload?.payment?.entity;
+            const orderId = paymentEntity?.order_id;
+            if (orderId) {
+                const booking = await Booking.findOne({ "payment.razorpayOrderId": orderId, paymentStatus: { $ne: "paid" } });
+                if (booking) {
+                    booking.paymentStatus = "failed";
+                    booking.payment.lastPaymentError = String(paymentEntity?.error_description || "Payment failed").slice(0, 500);
+                    await booking.save();
+                }
+            }
+        }
+        res.json({ success: true, received: true });
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.updateCodPaymentStatus = async (req, res, next) => {
+    try {
+        const { paymentStatus } = req.body || {};
+        if (!["pending", "paid"].includes(paymentStatus)) return fail(res, 400, "COD payment status must be pending or paid.");
+        const booking = await Booking.findById(req.params.id);
+        if (!booking) return fail(res, 404, "Booking not found");
+        if (booking.paymentMethod !== "cod") return fail(res, 409, "Only COD booking payment status can be changed manually.");
+        booking.paymentStatus = paymentStatus;
+        booking.payment.paidAt = paymentStatus === "paid" ? new Date() : null;
+        await booking.save();
+        res.json({ success: true, message: "COD payment status updated.", data: booking });
     } catch (err) {
         next(err);
     }

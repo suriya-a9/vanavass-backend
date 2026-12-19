@@ -21,6 +21,8 @@ app.use(cors());
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.set("trust proxy", 1);
 
+// Razorpay webhook signature verification requires the exact raw request body.
+app.use("/api/booking/webhook/razorpay", express.raw({ type: "application/json" }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
