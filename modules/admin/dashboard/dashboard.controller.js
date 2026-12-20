@@ -1,6 +1,7 @@
 const Booking = require("../../customer/booking/booking.model");
 const Room = require("../room/room.model");
 const Contact = require("../contact/contact.model");
+const { GroupAdventureBooking } = require("../../customer/groupAdventure/groupAdventure.model");
 
 exports.getDashboardOverview = async (req, res, next) => {
   try {
@@ -13,7 +14,8 @@ exports.getDashboardOverview = async (req, res, next) => {
     const previousMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
 
     const [bookingCounts, paidRevenue, thisMonthRevenue, previousMonthRevenue, uniqueGuests,
-      roomStats, newContacts, contactCounts, upcomingArrivals, recentBookings, recentContacts, monthlyRevenue] = await Promise.all([
+      roomStats, newContacts, contactCounts, upcomingArrivals, recentBookings, recentContacts,
+      groupAdventureCounts, groupAdventureGuests, groupAdventureRevenue, recentGroupAdventureBookings, monthlyRevenue] = await Promise.all([
       Booking.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
       Booking.aggregate([
         { $match: { paymentStatus: "paid", status: { $ne: "cancelled" } } },
@@ -46,6 +48,16 @@ exports.getDashboardOverview = async (req, res, next) => {
       Booking.find({ status: { $ne: "cancelled" } })
         .populate("room", "title").sort({ createdAt: -1 }).limit(6).lean(),
       Contact.find().sort({ createdAt: -1 }).limit(6).lean(),
+      GroupAdventureBooking.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
+      GroupAdventureBooking.aggregate([
+        { $match: { status: { $ne: "cancelled" } } },
+        { $group: { _id: null, total: { $sum: "$groupSize" } } },
+      ]),
+      GroupAdventureBooking.aggregate([
+        { $match: { "payment.status": "paid", status: { $ne: "cancelled" } } },
+        { $group: { _id: null, total: { $sum: "$pricing.total" } } },
+      ]),
+      GroupAdventureBooking.find().sort({ createdAt: -1 }).limit(8).lean(),
       Booking.aggregate([
         { $match: { paymentStatus: "paid", status: { $ne: "cancelled" }, $expr: { $gte: [{ $ifNull: ["$payment.paidAt", "$createdAt"] }, sixMonthsAgo] } } },
         { $addFields: { _paidDate: { $ifNull: ["$payment.paidAt", "$createdAt"] } } },
@@ -56,6 +68,7 @@ exports.getDashboardOverview = async (req, res, next) => {
 
     const countMap = Object.fromEntries(bookingCounts.map((item) => [item._id, item.count]));
     const contactMap = Object.fromEntries(contactCounts.map((item) => [item._id, item.count]));
+    const groupAdventureCountMap = Object.fromEntries(groupAdventureCounts.map((item) => [item._id, item.count]));
     const revenueMap = new Map(monthlyRevenue.map((item) => [`${item._id.year}-${item._id.month}`, item]));
     const monthly = [];
     for (let i = 0; i < 6; i += 1) {
@@ -83,6 +96,12 @@ exports.getDashboardOverview = async (req, res, next) => {
         newContacts,
         totalContacts: Object.values(contactMap).reduce((sum, value) => sum + value, 0),
         upcomingArrivals: upcomingArrivals.length,
+        groupAdventureBookings: Object.values(groupAdventureCountMap).reduce((sum, value) => sum + value, 0),
+        confirmedGroupAdventureBookings: groupAdventureCountMap.confirmed || 0,
+        completedGroupAdventureBookings: groupAdventureCountMap.completed || 0,
+        cancelledGroupAdventureBookings: groupAdventureCountMap.cancelled || 0,
+        groupAdventureGuests: groupAdventureGuests[0]?.total || 0,
+        groupAdventureRevenue: groupAdventureRevenue[0]?.total || 0,
       },
       bookingStatuses: [
         { label: "Confirmed", value: countMap.confirmed || 0 },
@@ -95,6 +114,12 @@ exports.getDashboardOverview = async (req, res, next) => {
       recentBookings,
       recentContacts,
       upcomingArrivals,
+      groupAdventureStatuses: [
+        { label: "Confirmed", value: groupAdventureCountMap.confirmed || 0 },
+        { label: "Completed", value: groupAdventureCountMap.completed || 0 },
+        { label: "Cancelled", value: groupAdventureCountMap.cancelled || 0 },
+      ],
+      recentGroupAdventureBookings,
     } });
   } catch (error) { next(error); }
 };
