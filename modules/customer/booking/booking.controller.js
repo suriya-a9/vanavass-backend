@@ -142,6 +142,33 @@ exports.createBooking = async (req, res, next) => {
         const extraGuestTotal = extraGuests * Number(room.extraGuestCharge || 0) * nights * unitCount;
         const taxesAndFees = taxesPerNight * nights * unitCount;
         const total = roomTotal + extraGuestTotal + taxesAndFees;
+
+        // Online bookings are persisted only after Razorpay confirms a successful payment.
+        let verifiedPayment = null;
+        if (paymentMethod === "online") {
+            const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body?.razorpayPayment || {};
+            const { keySecret } = razorpayConfig();
+            if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature || !keySecret) {
+                return fail(res, 400, "A verified Razorpay payment is required before creating an online booking.");
+            }
+            const expected = hmac(`${razorpay_order_id}|${razorpay_payment_id}`, keySecret);
+            if (!safeEqual(expected, razorpay_signature)) return fail(res, 400, "Payment signature verification failed.");
+            const paymentDetails = await razorpayRequest(`/payments/${encodeURIComponent(razorpay_payment_id)}`, "GET");
+            if (paymentDetails.order_id !== razorpay_order_id || paymentDetails.status !== "captured") {
+                return fail(res, 400, "Razorpay payment is not successful or does not match this order.");
+            }
+            if (Number(paymentDetails.amount) !== Math.round(total * 100) || paymentDetails.currency !== (room.price?.currency || "INR")) {
+                return fail(res, 400, "The verified payment amount does not match the booking total.");
+            }
+            verifiedPayment = {
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                razorpaySignature: razorpay_signature,
+                paidAt: new Date(),
+                lastPaymentError: ""
+            };
+        }
+
         const lead = guests[0];
         const booking = await Booking.create({
             bookingReference: `VAN-${new Date().getFullYear()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
@@ -159,8 +186,8 @@ exports.createBooking = async (req, res, next) => {
             },
             guests,
             paymentMethod,
-            paymentStatus: "pending",
-            payment: {},
+            paymentStatus: paymentMethod === "online" ? "paid" : "pending",
+            payment: verifiedPayment || {},
             pricing: {
                 currency: room.price?.currency || "INR",
                 nights,
@@ -184,46 +211,81 @@ exports.createBooking = async (req, res, next) => {
 };
 
 
-exports.createRazorpayOrder = async (req, res, next) => {
+exports.createRazorpayOrderForBooking = async (req, res, next) => {
     try {
-        const booking = await Booking.findById(req.params.id);
-        if (!booking) return fail(res, 404, "Booking not found");
-        if (booking.paymentMethod !== "online") return fail(res, 400, "This booking is not an online payment booking.");
-        if (booking.status === "cancelled") return fail(res, 409, "Cancelled bookings cannot be paid.");
-        if (booking.paymentStatus === "paid") return fail(res, 409, "This booking is already paid.");
-        if (booking.payment?.razorpayOrderId) {
-            return res.json({
-                success: true,
-                data: {
-                    orderId: booking.payment.razorpayOrderId,
-                    amount: Math.round(Number(booking.totalAmount) * 100),
-                    currency: booking.pricing?.currency || "INR",
-                    keyId: razorpayConfig().keyId,
-                    bookingReference: booking.bookingReference
-                }
-            });
+        const {
+            room: roomId, arrive, depart, adults, children = 0, units = 1
+        } = req.body || {};
+        if (!mongoose.isValidObjectId(roomId)) return fail(res, 400, "A valid room is required");
+        const checkIn = parseDay(arrive);
+        const checkOut = parseDay(depart);
+        if (!checkIn || !checkOut || checkOut <= checkIn) return fail(res, 400, "Valid check-in and check-out dates are required");
+        const today = new Date();
+        today.setUTCHours(0, 0, 0, 0);
+        if (checkIn < today) return fail(res, 400, "Check-in date cannot be in the past");
+        const nights = Math.round((checkOut - checkIn) / 86400000);
+        if (nights > 30) return fail(res, 400, "Stays are limited to 30 nights");
+        const adultCount = Number(adults);
+        const childCount = Number(children);
+        const unitCount = Number(units);
+        if (!Number.isInteger(adultCount) || adultCount < 1 || !Number.isInteger(childCount) || childCount < 0 ||
+            !Number.isInteger(unitCount) || unitCount < 1 || unitCount > 10) return fail(res, 400, "Invalid guest or room count");
+        const room = await Room.findOne({ _id: roomId, isActive: true }).populate("category", "isActive");
+        if (!room || !room.category?.isActive) return fail(res, 404, "Room is not available for booking");
+        const totalGuests = adultCount + childCount;
+        if (totalGuests > (room.maxGuests || 1) * unitCount) return fail(res, 400, "Guest count exceeds this room's capacity");
+        if (!Array.isArray(req.body?.guests) || req.body.guests.length !== totalGuests) {
+            return fail(res, 400, `Please provide details for all ${totalGuests} guests`);
         }
-        const amount = Math.round(Number(booking.totalAmount) * 100);
+        for (const [i, person] of req.body.guests.entries()) {
+            if (!person || !String(person.name || "").trim() || !Number.isInteger(Number(person.age)) ||
+                Number(person.age) < 0 || Number(person.age) > 120 ||
+                !["male", "female", "other", "prefer_not_to_say"].includes(person.gender) ||
+                !["adult", "child"].includes(person.type)) return fail(res, 400, `Please check guest ${i + 1} details`);
+        }
+        if (req.body.guests.filter(g => g.type === "adult").length !== adultCount ||
+            req.body.guests.filter(g => g.type === "child").length !== childCount) {
+            return fail(res, 400, "Guest types must match the selected adult and child counts");
+        }
+        const email = String(req.body?.guest?.email || "").trim().toLowerCase();
+        const rawPhone = String(req.body?.guest?.phone || "").trim();
+        const digits = rawPhone.replace(/\D/g, "");
+        const phone = rawPhone.startsWith("+") ? `+${digits}` : digits.length === 10 ? `+91${digits}` : `+${digits}`;
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail(res, 400, "Enter a valid email address");
+        if (!/^[+()\d\s.-]{7,20}$/.test(phone)) return fail(res, 400, "Enter a valid phone number");
+
+        const overlaps = await Booking.find({
+            room: room._id, status: { $in: blocking },
+            checkIn: { $lt: checkOut }, checkOut: { $gt: checkIn }
+        }).select("checkIn checkOut units").lean();
+        const nightsList = Array.from({ length: nights }, (_, i) => new Date(checkIn.getTime() + i * 86400000));
+        const peak = Math.max(0, ...nightsList.map(night => overlaps.reduce((sum, b) =>
+            b.checkIn <= night && night < b.checkOut ? sum + (b.units || 1) : sum, 0)));
+        const availableUnits = Math.max((room.totalRooms || 0) - peak, 0);
+        if (availableUnits < unitCount) return fail(res, 409, `Only ${availableUnits} room unit(s) are available for these dates. Please refresh availability.`);
+
+        const perNight = Number(room.price?.perNight || 0);
+        const taxesPerNight = Number(room.price?.taxesAndFees || 0);
+        const guestsPerRoom = Math.ceil(totalGuests / unitCount);
+        const extraGuests = Math.max(guestsPerRoom - Number(room.baseOccupancy || guestsPerRoom), 0);
+        const total = (perNight + taxesPerNight) * nights * unitCount +
+            extraGuests * Number(room.extraGuestCharge || 0) * nights * unitCount;
+        const amount = Math.round(total * 100);
         if (!Number.isSafeInteger(amount) || amount < 100) return fail(res, 400, "Booking amount must be at least ₹1.");
+
         const order = await razorpayRequest("/orders", "POST", {
             amount,
-            currency: booking.pricing?.currency || "INR",
-            receipt: booking.bookingReference.slice(0, 40),
-            notes: {
-                bookingId: String(booking._id),
-                bookingReference: booking.bookingReference
-            }
+            currency: room.price?.currency || "INR",
+            receipt: `VAN${Date.now()}${crypto.randomBytes(3).toString("hex")}`.slice(0, 40),
+            notes: { purpose: "Vanavass Resort booking" }
         });
-        booking.payment = { ...(booking.payment?.toObject?.() || booking.payment || {}), razorpayOrderId: order.id, lastPaymentError: "" };
-        await booking.save();
-        res.json({
+        res.status(201).json({
             success: true,
             data: {
                 orderId: order.id,
                 amount: order.amount,
                 currency: order.currency,
-                keyId: razorpayConfig().keyId,
-                bookingReference: booking.bookingReference
+                keyId: razorpayConfig().keyId
             }
         });
     } catch (err) {
@@ -231,30 +293,10 @@ exports.createRazorpayOrder = async (req, res, next) => {
     }
 };
 
-exports.verifyRazorpayPayment = async (req, res, next) => {
-    try {
-        const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
-        const booking = await Booking.findById(req.params.id);
-        if (!booking) return fail(res, 404, "Booking not found");
-        if (booking.paymentMethod !== "online") return fail(res, 400, "This booking does not use online payment.");
-        if (!booking.payment?.razorpayOrderId || booking.payment.razorpayOrderId !== razorpay_order_id) {
-            return fail(res, 400, "Payment order does not match this booking.");
-        }
-        const { keySecret } = razorpayConfig();
-        if (!keySecret) return fail(res, 503, "Razorpay is not configured.");
-        const expected = hmac(`${razorpay_order_id}|${razorpay_payment_id}`, keySecret);
-        if (!safeEqual(expected, razorpay_signature)) return fail(res, 400, "Payment signature verification failed.");
-        booking.payment.razorpayPaymentId = razorpay_payment_id;
-        booking.payment.razorpaySignature = razorpay_signature;
-        booking.payment.paidAt = new Date();
-        booking.payment.lastPaymentError = "";
-        booking.paymentStatus = "paid";
-        await booking.save();
-        res.json({ success: true, message: "Payment verified successfully.", data: booking });
-    } catch (err) {
-        next(err);
-    }
-};
+// Payment verification and booking persistence happen together in createBooking.
+// This endpoint is retained only to return a clear migration error to old clients.
+exports.verifyRazorpayPayment = async (req, res) =>
+    fail(res, 410, "Please use the booking endpoint with verified Razorpay payment details.");
 
 exports.markRazorpayPaymentFailed = async (req, res, next) => {
     try {
@@ -280,34 +322,9 @@ exports.razorpayWebhook = async (req, res, next) => {
         const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
         const expected = hmac(rawBody, webhookSecret);
         if (!signature || !safeEqual(expected, signature)) return fail(res, 400, "Invalid Razorpay webhook signature.");
-        const event = JSON.parse(rawBody.toString("utf8"));
-        if (["payment.captured", "order.paid"].includes(event.event)) {
-            const paymentEntity = event.payload?.payment?.entity;
-            const orderEntity = event.payload?.order?.entity;
-            const orderId = paymentEntity?.order_id || orderEntity?.id;
-            const paymentId = paymentEntity?.id || "";
-            const bookingId = paymentEntity?.notes?.bookingId || orderEntity?.notes?.bookingId;
-            const filter = bookingId ? { _id: bookingId } : { "payment.razorpayOrderId": orderId };
-            const booking = await Booking.findOne(filter);
-            if (booking && booking.paymentMethod === "online" && booking.payment?.razorpayOrderId === orderId) {
-                booking.paymentStatus = "paid";
-                booking.payment.razorpayPaymentId = paymentId || booking.payment.razorpayPaymentId;
-                booking.payment.paidAt = booking.payment.paidAt || new Date();
-                booking.payment.lastPaymentError = "";
-                await booking.save();
-            }
-        } else if (event.event === "payment.failed") {
-            const paymentEntity = event.payload?.payment?.entity;
-            const orderId = paymentEntity?.order_id;
-            if (orderId) {
-                const booking = await Booking.findOne({ "payment.razorpayOrderId": orderId, paymentStatus: { $ne: "paid" } });
-                if (booking) {
-                    booking.paymentStatus = "failed";
-                    booking.payment.lastPaymentError = String(paymentEntity?.error_description || "Payment failed").slice(0, 500);
-                    await booking.save();
-                }
-            }
-        }
+        // Unsuccessful attempts intentionally create no booking records.
+        // Successful payments are persisted by the verified checkout callback.
+        JSON.parse(rawBody.toString("utf8"));
         res.json({ success: true, received: true });
     } catch (err) {
         next(err);
