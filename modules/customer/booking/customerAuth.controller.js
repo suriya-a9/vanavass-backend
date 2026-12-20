@@ -4,6 +4,7 @@ const config = require("../../../config/default");
 const Customer = require("./customer.model");
 const CustomerOtp = require("./customerOtp.model");
 const Booking = require("./booking.model");
+const { GroupAdventureBooking } = require("../groupAdventure/groupAdventure.model");
 
 const fail = (res, status, message) => res.status(status).json({
   success: false,
@@ -241,27 +242,42 @@ exports.updateMe = async (req, res, next) => {
   }
 };
 
+const groupAdventurePhoneMatch = (phone) => {
+  const digits = String(phone || "").replace(/\D/g, "");
+  const localDigits = digits.length > 10 ? digits.slice(-10) : digits;
+  const variants = [...new Set([String(phone || ""), digits, localDigits, `+91${localDigits}`, `91${localDigits}`].filter(Boolean))];
+  const flexiblePattern = (value) => new RegExp(value.split("").map((ch) => `${ch}[\\s().+-]*`).join(""));
+  return { "contact.phone": { $in: [...variants, flexiblePattern(digits), flexiblePattern(localDigits)] } };
+};
+
 exports.getMyBookings = async (req, res, next) => {
   try {
     const phone = req.customer.phone;
-    const bookings = await Booking.find(phoneMatch(phone))
-      .populate("room", "title images roomSize maxGuests")
-      .sort({
-        checkIn: -1,
-        createdAt: -1
-      }).lean();
+    const [roomBookings, groupBookings] = await Promise.all([
+      Booking.find(phoneMatch(phone))
+        .populate("room", "title images roomSize maxGuests")
+        .sort({ checkIn: -1, createdAt: -1 }).lean(),
+      GroupAdventureBooking.find(groupAdventurePhoneMatch(phone))
+        .sort({ checkIn: -1, createdAt: -1 }).lean()
+    ]);
+
+    // Normalize both booking types into one account-page collection while retaining
+    // their original fields and payment structures for type-specific rendering.
+    const bookings = [
+      ...roomBookings.map((booking) => ({ ...booking, bookingType: "room" })),
+      ...groupBookings.map((booking) => ({ ...booking, bookingType: "group_adventure" }))
+    ].sort((a, b) => new Date(b.checkIn || b.createdAt) - new Date(a.checkIn || a.createdAt));
+
     const today = new Date();
     today.setUTCHours(0, 0, 0, 0);
-    const upcoming = bookings.filter(b => b.status !== "cancelled" && new Date(b.checkOut) >= today);
-    const previous = bookings.filter(b => b.status === "completed" || new Date(b.checkOut) < today);
-    res.json({
-      success: true,
-      data: {
-        bookings,
-        upcoming,
-        previous
-      }
-    });
+    const upcoming = bookings.filter((booking) =>
+      booking.status !== "cancelled" && new Date(booking.checkOut) >= today
+    );
+    const previous = bookings.filter((booking) =>
+      booking.status === "completed" || new Date(booking.checkOut) < today
+    );
+
+    res.json({ success: true, data: { bookings, upcoming, previous } });
   } catch (err) {
     next(err);
   }
