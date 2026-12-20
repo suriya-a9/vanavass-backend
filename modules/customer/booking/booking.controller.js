@@ -450,3 +450,67 @@ exports.updateVisitStatus = async (req, res, next) => {
         next(err);
     }
 };
+
+
+// Admin-created reservations are recorded as pay-at-property bookings; no online payment is fabricated.
+exports.createAdminBooking = async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    if (!mongoose.isValidObjectId(b.room)) return fail(res, 400, "Select a valid room.");
+    const checkIn = parseDay(b.checkIn), checkOut = parseDay(b.checkOut);
+    if (!checkIn || !checkOut || checkOut <= checkIn) return fail(res, 400, "Enter valid check-in and check-out dates.");
+    const adults = Number(b.adults), children = Number(b.children || 0), units = Number(b.units || 1);
+    if (!Number.isInteger(adults) || adults < 1 || !Number.isInteger(children) || children < 0 || !Number.isInteger(units) || units < 1) return fail(res, 400, "Enter valid guest and room counts.");
+    const room = await Room.findById(b.room).populate("category", "isActive");
+    if (!room || !room.category?.isActive || !room.isActive) return fail(res, 404, "Selected room is unavailable.");
+    const totalGuests = adults + children;
+    if (totalGuests > Number(room.maxGuests || 1) * units) return fail(res, 400, "Guest count exceeds room capacity.");
+    const nights = Math.round((checkOut - checkIn) / 86400000);
+    const overlaps = await Booking.find({ room: room._id, status: { $in: blocking }, checkIn: { $lt: checkOut }, checkOut: { $gt: checkIn } }).select("checkIn checkOut units").lean();
+    const peak = Math.max(0, ...Array.from({length:nights}, (_,i) => new Date(checkIn.getTime()+i*86400000)).map(day => overlaps.reduce((sum,x)=>x.checkIn<=day && day<x.checkOut ? sum+(x.units||1):sum,0)));
+    const available = Math.max(Number(room.totalRooms||0)-peak,0);
+    if (available < units) return fail(res, 409, `Only ${available} room unit(s) remain for these dates.`);
+    const name = String(b.name || "").trim(), email = String(b.email || "").trim().toLowerCase(), phone = String(b.phone || "").trim();
+    if (!name || !/^[+()\d\s.-]{7,20}$/.test(phone)) return fail(res, 400, "Enter customer name and a valid phone number.");
+    const perNight = Number(room.price?.perNight || 0), taxes = Number(room.price?.taxesAndFees || 0);
+    const guestCountPerRoom = Math.ceil(totalGuests/units), extra = Math.max(guestCountPerRoom-Number(room.baseOccupancy||guestCountPerRoom),0);
+    const roomTotal = perNight*nights*units, extraGuestTotal = extra*Number(room.extraGuestCharge||0)*nights*units, taxesAndFees=taxes*nights*units, total=roomTotal+extraGuestTotal+taxesAndFees;
+    const guests = Array.from({length:totalGuests},(_,i)=>({name:i===0?name:`Guest ${i+1}`,age: i<adults?18:10,gender:"prefer_not_to_say",type:i<adults?"adult":"child"}));
+    const booking = await Booking.create({ bookingReference:`VAN-${new Date().getFullYear()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`, room:room._id, checkIn, checkOut, units, adults, children, guest:{name,email,phone,specialRequests:String(b.specialRequests||"").trim()}, guests, paymentMethod:"cod", paymentStatus:"pending", pricing:{currency:room.price?.currency||"INR",nights,perNight,roomTotal,extraGuestTotal,taxesAndFees,total}, totalAmount:total, status:b.status==="confirmed"?"confirmed":"pending" });
+    res.status(201).json({success:true,message:"Booking created from admin panel.",data:await booking.populate("room","title")});
+  } catch(err) { next(err); }
+};
+
+
+exports.updateAdminBooking = async (req, res, next) => {
+  try {
+    const b=req.body||{}, booking=await Booking.findById(req.params.id);
+    if(!booking) return fail(res,404,"Booking not found.");
+    if(booking.paymentMethod==="online" && booking.paymentStatus==="paid") return fail(res,409,"Paid online bookings cannot be edited from admin. Use the payment/refund workflow.");
+    if(!mongoose.isValidObjectId(b.room)) return fail(res,400,"Select a valid room.");
+    const checkIn=parseDay(b.checkIn), checkOut=parseDay(b.checkOut);
+    if(!checkIn||!checkOut||checkOut<=checkIn) return fail(res,400,"Enter valid check-in and check-out dates.");
+    const adults=Number(b.adults), children=Number(b.children||0), units=Number(b.units||1);
+    if(!Number.isInteger(adults)||adults<1||!Number.isInteger(children)||children<0||!Number.isInteger(units)||units<1) return fail(res,400,"Enter valid guest and room counts.");
+    const room=await Room.findById(b.room).populate("category","isActive");
+    if(!room||!room.category?.isActive||!room.isActive) return fail(res,404,"Selected room is unavailable.");
+    const totalGuests=adults+children;
+    if(totalGuests>Number(room.maxGuests||1)*units) return fail(res,400,"Guest count exceeds room capacity.");
+    const nights=Math.round((checkOut-checkIn)/86400000);
+    const overlaps=await Booking.find({_id:{$ne:booking._id},room:room._id,status:{$in:blocking},checkIn:{$lt:checkOut},checkOut:{$gt:checkIn}}).select("checkIn checkOut units").lean();
+    const peak=Math.max(0,...Array.from({length:nights},(_,i)=>new Date(checkIn.getTime()+i*86400000)).map(day=>overlaps.reduce((sum,x)=>x.checkIn<=day&&day<x.checkOut?sum+(x.units||1):sum,0)));
+    const available=Math.max(Number(room.totalRooms||0)-peak,0);
+    if(available<units) return fail(res,409,`Only ${available} room unit(s) remain for these dates.`);
+    const name=String(b.name||"").trim(), email=String(b.email||"").trim().toLowerCase(), phone=String(b.phone||"").trim();
+    if(!name||!/^[+()\\d\\s.-]{7,20}$/.test(phone)) return fail(res,400,"Enter customer name and a valid mobile number.");
+    const perNight=Number(room.price?.perNight||0), taxes=Number(room.price?.taxesAndFees||0);
+    const guestCountPerRoom=Math.ceil(totalGuests/units), extra=Math.max(guestCountPerRoom-Number(room.baseOccupancy||guestCountPerRoom),0);
+    const roomTotal=perNight*nights*units, extraGuestTotal=extra*Number(room.extraGuestCharge||0)*nights*units, taxesAndFees=taxes*nights*units, total=roomTotal+extraGuestTotal+taxesAndFees;
+    const guests=Array.from({length:totalGuests},(_,i)=>({name:i===0?name:`Guest ${i+1}`,age:i<adults?18:10,gender:"prefer_not_to_say",type:i<adults?"adult":"child"}));
+    booking.room=room._id; booking.checkIn=checkIn; booking.checkOut=checkOut; booking.units=units; booking.adults=adults; booking.children=children;
+    booking.guest={...(booking.guest||{}),name,email,phone,specialRequests:String(b.specialRequests||"").trim()};
+    booking.guests=guests; booking.pricing={currency:room.price?.currency||"INR",nights,perNight,roomTotal,extraGuestTotal,taxesAndFees,total}; booking.totalAmount=total;
+    await booking.save();
+    res.json({success:true,message:"Booking updated.",data:await booking.populate("room","title")});
+  } catch(err){next(err);}
+};

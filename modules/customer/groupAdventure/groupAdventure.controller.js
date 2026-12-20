@@ -43,16 +43,16 @@ async function getSettings() {
     if (!settings) settings = (await GroupAdventureSettings.create({ key: "default" })).toObject();
     return settings;
 }
-async function capacityFor(checkIn, safariDate, settings) {
+async function capacityFor(checkIn, safariDate, settings, excludeId = null) {
     const [stayBookings, safariBookings] = await Promise.all([
         GroupAdventureBooking.find({
             checkIn: { $gte: checkIn, $lt: dateEnd(checkIn) },
             status: { $ne: "cancelled" }
-        }).select("groupSize").lean(),
+        }).where(excludeId ? { _id: { $ne: excludeId } } : {}).select("groupSize").lean(),
         GroupAdventureBooking.find({
             checkOut: { $gte: safariDate, $lt: dateEnd(safariDate) },
             status: { $ne: "cancelled" }
-        }).select("groupSize").lean()
+        }).where(excludeId ? { _id: { $ne: excludeId } } : {}).select("groupSize").lean()
     ]);
     const stayReserved = stayBookings.reduce((sum, booking) => sum + Number(booking.groupSize || 0), 0);
     const safariReserved = safariBookings.reduce((sum, booking) => sum + Number(booking.groupSize || 0), 0);
@@ -239,4 +239,47 @@ exports.updateAdminBookingStatus = async (req, res, next) => {
         if (!booking) return fail(res, 404, "Group adventure booking not found.");
         res.json({ success: true, data: booking, message: "Package booking status updated." });
     } catch (error) { next(error); }
+};
+
+
+exports.createAdminBooking = async (req, res, next) => {
+  try {
+    const b=req.body||{}, name=String(b.name||"").trim(), email=String(b.email||"").trim().toLowerCase(), phone=String(b.phone||"").trim();
+    const dateValue=typeof b.checkIn==="string" && /^\d{4}-\d{2}-\d{2}$/.test(b.checkIn) ? new Date(`${b.checkIn}T00:00:00.000Z`) : null;
+    const groupSize=Number(b.groupSize);
+    if(!dateValue || Number.isNaN(dateValue.getTime()) || dateValue.toISOString().slice(0,10)!==b.checkIn || !name || (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) || !/^[+()\d\s.-]{7,20}$/.test(phone) || !Number.isInteger(groupSize)||groupSize<1) return fail(res,400,"Enter valid date, customer details and group size.");
+    const today=new Date(); today.setUTCHours(0,0,0,0); if(dateValue<today) return fail(res,400,"Check-in date cannot be in the past.");
+    const settings=await getSettings(); if(!settings.isActive) return fail(res,409,"Group Adventure bookings are currently disabled.");
+    if(groupSize>settings.maxGuestsPerBooking) return fail(res,400,`Maximum group size is ${settings.maxGuestsPerBooking}.`);
+    const capacity=await capacityFor(dateValue,dateEnd(dateValue),settings); if(capacity.accommodationRemaining<groupSize || capacity.jeepRemaining<groupSize) return fail(res,409,"Not enough accommodation or jeep safari capacity for this date.");
+    const campfire=Boolean(b.campfire); if(campfire && !settings.campfireAvailable) return fail(res,400,"Campfire add-on is not currently available.");
+    const perPerson=Number(settings.pricePerPerson), campfireTotal=campfire?Number(settings.campfirePrice||0):0;
+    const booking=await GroupAdventureBooking.create({bookingReference:`VAG-${new Date().getFullYear()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,checkIn:dateValue,checkOut:dateEnd(dateValue),groupSize,contact:{name,email,phone},requests:String(b.requests||"").trim().slice(0,1000),campfire,pricing:{perPerson,guestsTotal:perPerson*groupSize,campfireTotal,total:perPerson*groupSize+campfireTotal},payment:{status:"paid",method:"admin_manual",razorpayOrderId:"",razorpayPaymentId:"",razorpaySignature:"",paidAt:new Date()},status:b.status==="confirmed"?"confirmed":"confirmed"});
+    res.status(201).json({success:true,message:"Group Adventure booking created from admin panel.",data:booking});
+  } catch(err){next(err);}
+};
+
+
+exports.updateAdminBooking = async (req,res,next) => {
+  try {
+    const b=req.body||{}, booking=await GroupAdventureBooking.findById(req.params.id);
+    if(!booking) return fail(res,404,"Group Adventure booking not found.");
+    if(booking.payment?.status==="paid" && booking.payment?.method!=="admin_manual") return fail(res,409,"Paid online bookings cannot be edited. Please handle payment adjustments separately.");
+    const name=String(b.name||"").trim(), email=String(b.email||"").trim().toLowerCase(), phone=String(b.phone||"").trim();
+    const dateValue=typeof b.checkIn==="string"&&/^\\d{4}-\\d{2}-\\d{2}$/.test(b.checkIn)?new Date(`${b.checkIn}T00:00:00.000Z`):null;
+    const groupSize=Number(b.groupSize);
+    if(!dateValue||Number.isNaN(dateValue.getTime())||dateValue.toISOString().slice(0,10)!==b.checkIn||!name||(email&&!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email))||!/^[+()\\d\\s.-]{7,20}$/.test(phone)||!Number.isInteger(groupSize)||groupSize<1) return fail(res,400,"Enter valid date, customer name, mobile number and group size.");
+    const today=new Date(); today.setUTCHours(0,0,0,0); if(dateValue<today) return fail(res,400,"Check-in date cannot be in the past.");
+    const settings=await getSettings(); if(groupSize>settings.maxGuestsPerBooking) return fail(res,400,`Maximum group size is ${settings.maxGuestsPerBooking}.`);
+    const capacity=await capacityFor(dateValue,dateEnd(dateValue),settings,booking._id);
+    if(capacity.accommodationRemaining<groupSize||capacity.jeepRemaining<groupSize) return fail(res,409,"Not enough accommodation or jeep safari capacity for this date.");
+    const campfire=Boolean(b.campfire); if(campfire&&!settings.campfireAvailable) return fail(res,400,"Campfire add-on is not currently available.");
+    const perPerson=Number(settings.pricePerPerson), campfireTotal=campfire?Number(settings.campfirePrice||0):0;
+    booking.checkIn=dateValue; booking.checkOut=dateEnd(dateValue); booking.groupSize=groupSize;
+    booking.contact={...(booking.contact||{}),name,email,phone};
+    booking.requests=String(b.requests||"").trim().slice(0,1000); booking.campfire=campfire;
+    booking.pricing={perPerson,guestsTotal:perPerson*groupSize,campfireTotal,total:perPerson*groupSize+campfireTotal};
+    await booking.save();
+    res.json({success:true,message:"Group Adventure booking updated.",data:booking});
+  } catch(err){next(err);}
 };

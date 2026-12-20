@@ -19,7 +19,7 @@ const groupAdventureBookingSchema = new mongoose.Schema({
     groupSize: { type: Number, required: true, min: 1 },
     contact: {
         name: { type: String, required: true, trim: true },
-        email: { type: String, required: true, trim: true, lowercase: true },
+        email: { type: String, required: false, trim: true, lowercase: true, default: "" },
         phone: { type: String, required: true, trim: true }
     },
     requests: { type: String, trim: true, maxlength: 1000, default: "" },
@@ -32,7 +32,7 @@ const groupAdventureBookingSchema = new mongoose.Schema({
         total: { type: Number, required: true }
     },
     payment: {
-        status: { type: String, enum: ["paid"], default: "paid" },
+        status: { type: String, enum: ["paid", "pending", "not_required"], default: "paid" },
         method: { type: String, default: "razorpay" },
         razorpayOrderId: { type: String, default: "" },
         razorpayPaymentId: { type: String, default: "" },
