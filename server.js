@@ -16,6 +16,7 @@ const roomRouter = require("./modules/admin/room/room.routes");
 const availabilityRouter = require("./modules/customer/availability/availability.routes");
 const bookingRouter = require("./modules/customer/booking/booking.routes");
 const customerAuthRouter = require("./modules/customer/booking/customerAuth.routes");
+const contactRouter = require("./modules/admin/contact/contact.routes");
 
 app.use(cors());
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
@@ -44,6 +45,7 @@ app.use("/api/room", roomRouter);
 app.use("/api/availability", availabilityRouter);
 app.use("/api/booking", bookingRouter);
 app.use("/api/customerAuth", customerAuthRouter);
+app.use("/api/contact", contactRouter);
 
 app.use((err, req, res, next) => {
     logger.error(err.stack);
